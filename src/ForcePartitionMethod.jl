@@ -3,25 +3,38 @@ using StaticArrays
 using LinearAlgebra: tr,dot
 
 """
+    ml(pois)
+
+The `MultiLevelPoisson` actually holding the pressure system's `x`/`z`/`n` state —
+`pois` itself for a plain solver, or `pois.ml` when wrapped (e.g. `BiotSavartPoisson`).
+Dispatches on type instead of `typeof(pois) == WaterLily.MultiLevelPoisson`, which is
+always `false` for a concrete parametric instance and so never actually matched.
+"""
+ml(pois::WaterLily.MultiLevelPoisson) = pois
+ml(pois) = pois.ml # BiotSavartPoisson (and any other single-level wrapper)
+
+"""
     ForcePartitionMethod(sim::WaterLily.Simulation)
 
     A struct to compute the influence of the flow field on a body.
     - ϕ: potential field (allocates a new field)
     - σ: scalar field (points to `sim.flow.σ` to avoid allocating)
     - f: vector field (points to `sim.flow.f` to avoid allocating)
-    - pois: poisson solver (points to `sim.pois` to avoid allocating)
+    - pois: the underlying `MultiLevelPoisson`, resolved once via `ml(sim.pois)` so
+      it doesn't need re-resolving on every `potential!` call, even when `sim.pois` is
+      wrapped (e.g. `BiotSavartPoisson`)
     - body: body (points to `sim.body` to avoid allocating)
 """
 struct ForcePartitionMethod{A,T,Sf<:AbstractArray{T},Vf<:AbstractArray{T}}
     ϕ :: Sf
     σ :: Sf
     f :: Vf
-    pois :: AbstractPoisson
+    pois :: WaterLily.MultiLevelPoisson
     body :: AbstractBody
     function ForcePartitionMethod(sim::AbstractSimulation;axis=1)
         @assert !(ndims(sim.flow.u)==2 && axis ∈ [3,4,5]) "Only 1, 2 and 6 are valid axis for 2D sims"
         ϕ,σ,f = copy(sim.flow.p),sim.flow.σ,sim.flow.f # σ and f point to the flow fields
-        new{axis,eltype(sim.flow.u),typeof(ϕ),typeof(f)}(ϕ,σ,f,sim.pois,sim.body) # we point to the poisson solver of the flow
+        new{axis,eltype(sim.flow.u),typeof(ϕ),typeof(f)}(ϕ,σ,f,ml(sim.pois),sim.body) # we point to the poisson solver of the flow
     end
 end
 
@@ -33,16 +46,17 @@ end
 """
 function potential!(FPM::ForcePartitionMethod{A,T},body;x₀=0,axis=nothing,tᵢ=0) where {A,T}
     @assert !(ndims(FPM.ϕ)==2 && axis ∈ [3,4,5]) "Only 1, 2 and 6 are valid axis for 2D sims"
-    # first we need to save the pressure field
+    isnothing(axis) && (axis=A) # if we provide an axis, we use it
+    # save the pressure field, since we reuse the flow's solver to get the potential
     @inside FPM.σ[I] = FPM.pois.x[I]
     # generate source term
-    isnothing(axis) && (axis=A) # if we provide an axis, we use it
     @inside FPM.pois.z[I] = source(body,loc(0,I,T),x₀,axis,tᵢ)
     # solver for potential
     solver!(FPM.pois); pop!(FPM.pois.n) # keep the tol the same as the pressure and don't write the iterations
     # copy to the FPM
     @inside FPM.ϕ[I] = FPM.pois.x[I]
-    @inside FPM.pois.x[I] = FPM.σ[I] # put back pressure field
+    # put back pressure field
+    @inside FPM.pois.x[I] = FPM.σ[I]
 end
 potential!(FPM;kwargs...) = potential!(FPM,FPM.body;kwargs...) # for backward compatibility
 
@@ -66,7 +80,7 @@ end
     moment(body,x,x₀,i,tᵢ)
 
     Compute the the source term for the moment influence potential
-    of the body at time tᵢ aroudn point x₀.
+    of the body at time tᵢ around point x₀.
 """
 function moment(body,x,x₀,i,tᵢ)
     dᵢ,nᵢ,_ = measure(body,x,tᵢ)
@@ -83,7 +97,7 @@ cross(i,a::SVector{3},b::SVector{3}) = (j=i%3+1;k=(i+1)%3+1;a[j]*b[k]-a[k]*b[j])
 function Qcriterion(I,u)
     J = ∇u(I,u)
     S,Ω = (J+J')/2,(J-J')/2
-    0.5*(√(tr(Ω*Ω'))^2-√(tr(S*S'))^2)
+    0.5*(tr(Ω*Ω')-tr(S*S'))
 end
 ∇u(I::CartesianIndex{2},u) = @SMatrix [WaterLily.∂(i,j,I,u) for i ∈ 1:2, j ∈ 1:2]
 ∇u(I::CartesianIndex{3},u) = @SMatrix [WaterLily.∂(i,j,I,u) for i ∈ 1:3, j ∈ 1:3]
@@ -133,7 +147,7 @@ function ∮UϕdS!(FPM::ForcePartitionMethod,a::Flow,tᵢ=sum(a.Δt);
     sum(T,FPM.σ)
 end
 using ForwardDiff: derivative
-@inline vbody(body::AbstractBody,x,t=0;fastd²=0) = measure(body,x,t;fastd²)[3]
+@inline vbody(body::AbstractBody,x,t=0;fastd²=Inf) = measure(body,x,t;fastd²)[3]
 @inline function dUdtnds(I,body,tᵢ,T)
     d,nᵢ,_ = measure(body, loc(0,I), tᵢ)
     aᵢ = derivative(tᵢ->vbody(body, loc(0,I), tᵢ), tᵢ)
@@ -157,15 +171,19 @@ function ∮ReωdS!(FPM::ForcePartitionMethod{A,T},a::Flow{D},tᵢ=sum(a.Δt);
     # get potential
     recompute && potential!(FPM;x₀=x₀,axis=axis,tᵢ=tᵢ)
     isnothing(axis) && (axis = A)
-    e₁ = zeros(D); e₁[min((axis-1)%3+1,D)] = 1; e₁ = SVector{D}(e₁)
-    # compute the vorticity × normal
-    C = ceil(Int,axis/3) # 1 for force, 2 for moment
-    @WaterLily.loop FPM.σ[I] = a.ν*dot(ωxn(I,a.u,FPM.body,tᵢ),∇ϕ(I,FPM.ϕ).-e₁x(e₁,loc(0,I),x₀,Val{C}())) over I ∈ inside(FPM.σ)
+    e₁ = zeros(T,D); e₁[min((axis-1)%3+1,D)] = one(T); e₁ = SVector{D,T}(e₁)
+    # compute the vorticity × normal; use explicit Val{1}/Val{2} so the GPU compiler
+    # sees a compile-time constant instead of a runtime-dispatched Val{C}
+    if axis ≤ 3  # force
+        @WaterLily.loop FPM.σ[I] = a.ν*dot(ωxn(I,a.u,FPM.body,tᵢ),∇ϕ(I,FPM.ϕ).-e₁x(e₁,loc(0,I),x₀,Val{1}())) over I ∈ inside(FPM.σ)
+    else          # moment
+        @WaterLily.loop FPM.σ[I] = a.ν*dot(ωxn(I,a.u,FPM.body,tᵢ),∇ϕ(I,FPM.ϕ).-e₁x(e₁,loc(0,I),x₀,Val{2}())) over I ∈ inside(FPM.σ)
+    end
     # return the integral over the body
     sum(promote_type(Float64,T),FPM.σ)
 end
 
-#term ê₁ for force calculation, returns ê₁
+# term ê₁ for force calculation, returns ê₁
 @inline @fastmath e₁x(e₁,x,x₀,::Val{1}) = e₁
 # the term ê₁×(X-Xₔ) for the moment calculation, assuming ê₁ 2D is out of plane [0,0,1]
 @inline @fastmath e₁x(e₁::SVector{2},x,x₀,::Val{2}) = SA[-(x[2]-x₀[2]), (x[1]-x₀[1])]
@@ -184,8 +202,6 @@ function ωxn(I::CartesianIndex{2},u,body,tᵢ)
 end
 
 # compute ω×n at the body surface, 3D version
-import WaterLily: fSV,permute
-cross(a::SVector{3},b::SVector{3}) = fSV(i->permute((j,k)->a[j]*b[k],i),3)
 function ωxn(I::CartesianIndex{3},u,body,tᵢ)
     d,n,_ = measure(body,loc(0,I),tᵢ)
     ω = WaterLily.ω(I,u) # at cell center

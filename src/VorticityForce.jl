@@ -15,6 +15,9 @@ struct VortexImpulse{D,T,Vf<:AbstractArray{T}}
 end
 
 import WaterLily: @loop
+# vortex_force: WIP, broken (missing @loop domain, undefined ωy, mismatched loop vars)
+# and unused; disabled until it's actually needed.
+#=
 function vortex_force(Iω::VortexImpulse{2},sim;axis=1)
     j,sgn = axis%2+1,(-1)^(axis+1) # 1->y, 2->x
     @loop Iω.ω[I,1] = sgn*WaterLily.curl(3,I,sim.flow.u)*WaterLily.loc(j,I)[j]
@@ -29,3 +32,4 @@ function vortex_force(Iω::VortexImpulse{3},sim;axis=1)
     push!(Iω.Ix, sum(ωy[inside(ωy)]))
     return (Iω.Ix[end]-Iω.Ix[end-1])/(Iω.time[end]-Iω.time[end-1])
 end
+=#
