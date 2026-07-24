@@ -1,5 +1,8 @@
 module ForcePartition
 
+include("ScalarFMM.jl")
+export pfm_neumannBC!, MLScalar, pfm_targets
+
 include("ForcePartitionMethod.jl")
 export ForcePartitionMethod,potential!,∫2QϕdV!,∮UϕdS!,∮ReωdS!
 

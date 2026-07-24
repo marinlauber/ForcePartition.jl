@@ -11,14 +11,14 @@ end
 
 # run a sim and plot the time evolution
 using CUDA
-sim = make_circle(L=64,mem=Array)
+sim = make_circle(L=64,mem=CuArray)
 fpm = ForcePartitionMethod(sim)
 potential!(fpm,fpm.body;tᵢ=0,axis=1)
 t₀,duration,step = 0.,50,0.05
 force,forcev,fp,fv = [],[],[],[]
 Qϕ = sim.flow.σ # pointer
 
-@time @gif for tᵢ in range(t₀,t₀+duration;step)
+@gif for tᵢ in range(t₀,t₀+duration;step)
     # update until time tᵢ in the background
     while sim_time(sim) < tᵢ
         # update flow
